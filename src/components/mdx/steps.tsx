@@ -1,8 +1,8 @@
 'use client'
 
 import { createContext, useContext, type ReactNode } from 'react'
-import { InlineCodeText } from '@/components/mdx/inline-code-text'
-import { plainInlineText } from '@/lib/inline-code'
+import { LinkedTitleText } from '@/components/mdx/inline-code-text'
+import { plainLinkedTitle } from '@/lib/inline-code'
 import { cn } from '@/lib/utils'
 
 // ---------------------------------------------------------------------------
@@ -37,23 +37,31 @@ export function Steps({ children, className, titleSize }: StepsProps) {
 // ---------------------------------------------------------------------------
 
 interface StepProps {
-  title: string
+  /** Plain text, with `code` spans in backticks and Markdown links (`[label](url)`) rendered as such. */
+  title?: string
   titleSize?: StepTitleSize
-  /** Set by the page's heading pass for a title that is a heading, so the table of contents can list it and scroll to it. */
+  /**
+   * Set by the page's heading pass for a title that is a heading, so the table of contents can list it and scroll to it.
+   * A step whose title is plain text carries an authored id on the step itself, as Mintlify does.
+   */
   id?: string
   children?: ReactNode
 }
 
-function StepTitle({ as: Title, id, children }: { as: StepTitleSize; id?: string; children: string }) {
+function StepTitle({ as: Title, id, children }: { as: StepTitleSize; id?: string; children?: string }) {
+  // Mintlify allows a step without a title: it shows the number and the content only.
+  if (!children?.trim()) return null
   // A plain-text (`p`) title is never a heading, whatever id it was handed.
-  const heading = id && Title !== 'p' ? { id, 'data-heading': plainInlineText(children), 'data-level': Number(Title[1]) } : undefined
-  return <Title {...heading} className="font-heading text-[1.02rem] font-semibold tracking-[-0.012em] text-foreground"><InlineCodeText>{children}</InlineCodeText></Title>
+  const heading = id && Title !== 'p' ? { id, 'data-heading': plainLinkedTitle(children), 'data-level': Number(Title[1]) } : undefined
+  return <Title {...heading} className="font-heading text-[1.02rem] font-semibold tracking-[-0.012em] text-foreground"><LinkedTitleText>{children}</LinkedTitleText></Title>
 }
 
 export function Step({ title, titleSize, id, children }: StepProps) {
   const inherited = useContext(StepsTitleSizeContext)
+  const size = titleSize ?? inherited ?? 'h3'
   return (
     <div
+      id={size === 'p' ? id : undefined}
       className="thally-step relative grid grid-cols-[30px_minmax(0,1fr)] gap-x-5 pb-[34px] last:pb-0"
       style={{ counterIncrement: 'step 1' }}
     >
@@ -65,7 +73,7 @@ export function Step({ title, titleSize, id, children }: StepProps) {
 
       {/* Step content */}
       <div className="min-w-0 pt-1">
-        <StepTitle as={titleSize ?? inherited ?? 'h3'} id={id}>{title}</StepTitle>
+        <StepTitle as={size} id={id}>{title}</StepTitle>
         {children ? (
           <div className="prose prose-sm dark:prose-invert mt-2 max-w-none text-foreground/80">
             {children}

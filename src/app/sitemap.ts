@@ -1,4 +1,6 @@
 import type { MetadataRoute } from 'next'
+import { connection } from 'next/server'
+import { isRemoteContentSource } from '@/lib/content-source'
 import { canReaderViewPage, getSeoConfig, getVisiblePageIds, loadDocEntries } from '@/data/docs'
 import { getAllApiOperationNodes } from '@/data/api-reference'
 
@@ -16,6 +18,9 @@ import { canReaderAccessUnmarkedContent, ANONYMOUS_READER } from '@/lib/reader-a
  * whoever requests it, so a restricted page is never announced.
  */
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  // A configured origin can resolve without headers. Asset-backed content still
+  // needs request-time authority after content-only publishes reuse this Worker.
+  if (isRemoteContentSource()) await connection()
   const baseUrl = await getRequestOrigin()
   const allEntries = await loadDocEntries(ANONYMOUS_READER)
   const visibleIds = getSeoConfig().sitemap === 'navigable' ? getVisiblePageIds() : null
@@ -39,8 +44,8 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
           const translation = locale.code === i18n.defaultLocale
             ? null
             : await getIndexableDocTranslation(doc.slug, locale.code)
-          // Build/check-out mtimes do not prove when prose changed. Only an
-          // authored date can safely become a crawler-visible lastmod value.
+          // Canonical provenance comes from authored overrides or hash-bound
+          // source history/publication metadata, never checkout mtimes.
           const updated = locale.code === i18n.defaultLocale
             ? doc.lastUpdated
             : translation?.lastUpdated
@@ -60,6 +65,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 
   const apiPages: MetadataRoute.Sitemap = apiNodes.map((node) => ({
     url: `${baseUrl}${node.href}`,
+    ...(node.pageUpdate ? { lastModified: new Date(node.pageUpdate.date) } : {}),
     changeFrequency: 'weekly',
     priority: 0.6,
   }))
@@ -81,5 +87,8 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     },
   ]
 
-  return [...docPages, ...apiPages, ...staticPages]
+  // Special routes can also be navigable documents. Keep their first entry,
+  // which contains document locale alternates and authored modification dates.
+  return [...docPages, ...apiPages, ...staticPages].filter((entry, index, pages) =>
+    pages.findIndex(candidate => candidate.url === entry.url) === index)
 }

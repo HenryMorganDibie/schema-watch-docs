@@ -188,7 +188,9 @@ body {
   max-width: 100%;
   min-height: 44px;
   padding-inline: 0;
-  border-bottom-width: 2px;
+  /* The selection marker is drawn by ::after so it can sit on the header rule. */
+  position: relative;
+  border-bottom-width: 0;
   /* Wrap whole items first, but let a label wider than the shell remain readable. */
   white-space: normal;
   overflow-wrap: anywhere;
@@ -197,9 +199,18 @@ body {
   transition: color 150ms;
 }
 
-.thally-docs-tabs .thally-nav-tab-item[aria-current='page'] {
-  /* Brand the selection marker while keeping collection labels neutral. */
-  border-bottom-color: var(--docs-accent);
+.thally-docs-tabs .thally-nav-tab-item[aria-current='page']::after {
+  /* Brand the selection marker while keeping collection labels neutral. The
+     marker overlaps the header's 1px bottom rule (bottom: -1px) so the active
+     tab reads as a highlighted stretch of that rule, not a second line stacked
+     above it. */
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  bottom: -1px;
+  height: 1px;
+  background: var(--docs-accent);
+  pointer-events: none;
 }
 
 /* Any in-content anchor target (migrated <a id> or wrapper with an id) needs the same offset as headings. */
@@ -307,6 +318,11 @@ body {
 .thally-docs-sidebar {
   align-self: stretch;
   background: var(--docs-bg);
+}
+
+/* A `mode: custom` page spans the page, as on Mintlify. */
+.thally-docs-root:has([data-doc-mode='custom']) .thally-docs-sidebar {
+  display: none;
 }
 
 .thally-docs-sidebar a[aria-current='page'] {
@@ -817,8 +833,27 @@ html[data-icon-library='tabler'] .thally-icon[data-icon-source='lucide'] > .thal
 }
 
 .thally-docs-chat-user {
-  border-radius: 14px 14px 4px 14px;
-  background: var(--docs-surface-2);
+  min-width: 0;
+  max-width: 85%;
+  overflow: hidden;
+  border-radius: 0.75rem;
+  background: color-mix(in oklab, var(--docs-ink) 5%, var(--docs-bg));
+  color: var(--docs-ink);
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 400;
+  line-height: 1.5;
+}
+
+/* Questions use the site's body face and a compact rhythm independently of
+   article paragraph styles; pasted lines and long identifiers stay readable. */
+.thally-docs-chat-user > .thally-docs-chat-question {
+  margin: 0;
+  max-width: none;
+  padding: 0.5rem 0.75rem;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .thally-docs-chat-sources {

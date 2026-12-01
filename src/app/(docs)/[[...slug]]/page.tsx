@@ -9,17 +9,19 @@ import { notFound, redirect } from 'next/navigation'
 import { ApiLayout } from '@/components/api/api-layout'
 import { ManualApiEndpoint } from '@/components/api/manual-api-endpoint'
 import { OperationPanel } from '@/components/api/operation-panel'
+import { packValue } from '@/lib/openapi/pack-operation'
 import { resolvePlaygroundDisplay } from '@/lib/openapi/playground-display'
 import { DocHeader } from '@/components/docs/doc-header'
 import { DocPagination } from '@/components/docs/doc-pagination'
 import { DocLayout } from '@/components/docs/doc-layout'
+import { getEffectivePageDateVisibility } from '@/lib/cloud-link/page-date-visibility'
 import { LocaleFallbackBanner } from '@/components/docs/locale-fallback-banner'
 import { LocaleStaleBanner } from '@/components/docs/locale-stale-banner'
 import { LocalizedSidebarHydrator } from '@/components/layout/localized-sidebar-hydrator'
 import { LocaleAvailabilityHydrator } from '@/components/layout/locale-availability'
 import { JsonLdScript } from '@/components/seo/json-ld-script'
 import { lookupApiOperationForFrontmatter } from '@/data/api-reference'
-import { ensureDocPublication, getApiPlaygroundDisplay, getDocEntries, getEyebrowMode, getSeoConfig, isDocPublished, loadNavContext } from '@/data/docs'
+import { ensureDocPublication, getApiPlaygroundDisplay, getDocEntries, getEyebrowMode, getNotFoundRedirect, getSeoConfig, isDocPublished, loadNavContext } from '@/data/docs'
 import { getDocFromParams } from '@/data/get-doc'
 import { loadRootDocumentRedirect } from '@/lib/document-root-redirect'
 import { hasDocTranslation } from '@/lib/i18n/translation-source'
@@ -107,7 +109,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
     route.isLocaleRoute ? route.locale : undefined,
   )
   if (!doc) return {}
-  // The page 404s when its documented operation is hidden or excluded; give it no title, canonical or social preview.
+  // The page 404s when its documented operation is excluded; give it no title, canonical or social preview.
   await ensureDocPublication()
   if (!isDocPublished(doc.id, route.isLocaleRoute ? route.locale : undefined)) return {}
   // A page this reader may not see gets no title, description or preview image.
@@ -171,6 +173,16 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   }
 }
 
+/**
+ * Where an address with no page goes when docs.json sets `errors.404.redirect`, as on Mintlify: the home page, or that
+ * of the locale. Not the home page itself, which has nowhere better to go (and could loop), nor a file name, which
+ * stays a 404 so a missing image or download is not answered with a page.
+ */
+function missingPageRedirect(docSlug: Array<string> | undefined, locale: string | undefined, defaultLocale: string): string | undefined {
+  if (!getNotFoundRedirect() || !docSlug?.length || /\.[a-z0-9]+$/i.test(docSlug[docSlug.length - 1])) return undefined
+  return locale ? localizedPath('/', locale, defaultLocale) : '/'
+}
+
 export default async function DocsPage({ params }: PageProps) {
   const routeParams = await params
   const i18n = await getEffectiveI18nConfig()
@@ -179,6 +191,8 @@ export default async function DocsPage({ params }: PageProps) {
   // the same path (and so reader-auth sites always render per request).
   const reader = await getReaderContext()
   const requestedPath = `/${(routeParams.slug ?? []).join('/')}`
+  // A page the reader may not see and one that is not published are answered like an address with no page.
+  const missingTarget = missingPageRedirect(route.docSlug, route.isLocaleRoute ? route.locale : undefined, i18n.defaultLocale)
   const doc = await getDocFromParams(
     route.docSlug,
     route.isLocaleRoute ? route.locale : undefined,
@@ -191,12 +205,13 @@ export default async function DocsPage({ params }: PageProps) {
       const target = await loadRootDocumentRedirect({ i18n, reader, locale: route.isLocaleRoute ? route.locale : undefined })
       if (target) redirect(target)
     }
-    denyDocumentAccess(reader, requestedPath)
+    denyDocumentAccess(reader, requestedPath, missingTarget)
   }
   if (!(await canReaderViewResolvedDoc(doc, reader, route.isLocaleRoute ? route.locale : undefined))) {
-    denyDocumentAccess(reader, requestedPath)
+    denyDocumentAccess(reader, requestedPath, missingTarget)
   }
 
+  const showLastUpdated = await getEffectivePageDateVisibility()
   const siteUrl = getSiteUrl()
   const effectiveSite = resolveBuildSiteConfig()
   const primaryHref = docPathFromSlug(doc.slug)
@@ -229,6 +244,7 @@ export default async function DocsPage({ params }: PageProps) {
     description: await tagDescription(doc),
     keywords: doc.keywords,
     lastUpdated: doc.lastUpdated,
+    pageUpdate: doc.pageUpdate,
     locale: contentLocale,
     breadcrumb: nav.breadcrumb,
   })
@@ -248,9 +264,12 @@ export default async function DocsPage({ params }: PageProps) {
   const playground = resolvePlaygroundDisplay(doc.playground, getApiPlaygroundDisplay())
   if (doc.openapi) {
     const lookup = await lookupApiOperationForFrontmatter(doc.openapi)
-    // A hidden or excluded operation is withheld on purpose: 404 on every site.
+    // An excluded operation is withheld on purpose: 404 on every site. A hidden one is rendered, as on Mintlify.
     // Only a reference that cannot be resolved at all keeps the authored page, with a notice.
-    if (lookup.node === null && lookup.reason === 'withheld') notFound()
+    if (lookup.node === null && lookup.reason === 'withheld') {
+      if (missingTarget) redirect(missingTarget)
+      notFound()
+    }
     const operationNode = lookup.node
 
     if (!operationNode) {
@@ -260,7 +279,7 @@ export default async function DocsPage({ params }: PageProps) {
           {localeAvailability}
           {localizedNavigation}
           <JsonLdScript data={jsonLd} />
-          <DocLayout doc={doc} locale={contentLocale} navigation={nav}>
+          <DocLayout doc={doc} locale={contentLocale} navigation={nav} showLastUpdated={showLastUpdated}>
             {localeNotice}
             <p role="note" className="not-prose rounded-md border border-border bg-muted px-4 py-3 text-sm text-muted-foreground">
               The API endpoint for this page could not be loaded, so only the page text is shown.
@@ -280,10 +299,10 @@ export default async function DocsPage({ params }: PageProps) {
           <JsonLdScript data={jsonLd} />
           {localeNotice}
           <div className="not-prose">
-            <DocHeader doc={doc} eyebrow={getEyebrowMode() === 'path' ? nav.groupPath : nav.group} showDescription={doc.descriptionPlacement !== 'operation'} />
+            <DocHeader doc={doc} eyebrow={getEyebrowMode() === 'path' ? nav.groupPath : nav.group} showDescription={doc.descriptionPlacement !== 'operation'} showLastUpdated={showLastUpdated} />
           </div>
           <ApiLayout>
-            <OperationPanel operation={operationNode.operation} showDescription={!doc.description || doc.descriptionPlacement === 'operation'} playground={playground} locale={contentLocale}>
+            <OperationPanel operation={packValue(operationNode.operation)} showDescription={!doc.description || doc.descriptionPlacement === 'operation'} playground={'revealed' in lookup && playground === 'interactive' ? 'simple' : playground} locale={contentLocale}>
               <Body />
             </OperationPanel>
           </ApiLayout>
@@ -302,9 +321,8 @@ export default async function DocsPage({ params }: PageProps) {
       {localeAvailability}
       {localizedNavigation}
       <JsonLdScript data={jsonLd} />
-      <DocLayout doc={doc} locale={contentLocale} navigation={nav}>
+      <DocLayout doc={doc} locale={contentLocale} navigation={nav} showLastUpdated={showLastUpdated} endpoint={doc.manualApi ? <ManualApiEndpoint operation={doc.manualApi} playground={playground} locale={contentLocale} /> : undefined}>
         {localeNotice}
-        {doc.manualApi ? <ManualApiEndpoint operation={doc.manualApi} playground={playground} locale={contentLocale} /> : null}
         <Content />
       </DocLayout>
     </>

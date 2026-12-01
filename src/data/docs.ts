@@ -3,7 +3,7 @@ import type { NormalizedOperation } from '@/lib/openapi/types'
 import { sanitizeApiMdxConfig, type ApiMdxConfig } from '@/lib/openapi/manual-operation'
 import { getContentIndex, loadContentIndex, type ContentIndex } from '@/lib/content-index'
 import { parseFrontmatter } from '@/lib/frontmatter'
-import { listRuntimeSources, readRuntimeSource, runtimeSourceExists } from '@/lib/runtime-sources'
+import { listRuntimeSources, readRuntimeSource, runtimeSourceExists, runtimeSourcePageUpdate } from '@/lib/runtime-sources'
 import { getDocsJsonConfig, getDocsJsonConfigRevision } from '@/lib/docs-json-config'
 import { resolveIconLibrary, type IconLibrary, type IconStyle } from '@/lib/icon-library'
 import { projectNavigationContract } from '@thallylabs/core/navigation'
@@ -26,6 +26,7 @@ import {
   type PageAccess,
   type ReaderContext,
 } from '@/lib/reader-auth/access'
+import { resolvePageUpdate, type PageUpdateMetadata } from '@/lib/page-update'
 
 
 // ---------------------------------------------------------------------------
@@ -50,6 +51,8 @@ export interface DocEntry {
   component: ComponentType<Record<string, unknown>>
   timeEstimate: string
   lastUpdated: string
+  /** Canonical date plus truthful update/publication provenance. */
+  pageUpdate?: PageUpdateMetadata
   /** Public provenance: ISO date a human last confirmed this page is accurate. */
   lastVerified?: string
   /** Public provenance: product version this page was verified against. */
@@ -131,17 +134,25 @@ export interface SidebarCollection {
   description?: string
   icon?: string
   sections: Array<NavigationSection>
+  /**
+   * Pages the tab lists but their frontmatter hides. They are not in `sections`,
+   * so no sidebar, pagination or machine listing shows them, yet the tab (and
+   * their authored `groupPath`) still owns them: opening one keeps this tab.
+   */
+  hiddenItems?: Array<NavigationItem>
   href?: string
   api?: DocsJsonApiConfig
 }
 
 export interface NavigationItem {
+  /** Request method from structured API metadata; never inferred from the label. */
+  method?: string
   id: string
   title: string
   href: string
+  /** Where the redirect from `href` ends, fragment included. `href` stays the page's identity; only the link follows this. */
+  redirectTo?: string
   badge?: string
-  /** HTTP method of the page's `openapi:` operation, shown as a pill in the sidebar. */
-  method?: string
   /** Sidebar icon from page frontmatter (name, or an image path/URL). */
   icon?: string
   iconType?: IconStyle
@@ -304,6 +315,8 @@ export type ContentIconTone = 'neutral' | 'accent'
 
 export interface DocsJsonConfig {
   tabs: Array<DocsJsonTab>
+  /** Reader date visibility; metadata is retained when the label is hidden. */
+  content?: { showLastUpdated?: boolean }
   /** Local, customer-owned stylesheets served from public/. */
   stylesheets?: Array<string>
   /** Page breadcrumb trail above each title. Defaults to true; `false` hides it. */
@@ -335,9 +348,11 @@ export interface DocsJsonConfig {
     shortcuts?: Array<DocsNavigationShortcut>
   }
   redirects?: Array<DocsJsonRedirect>
+  /** Mintlify `errors`: with `404.redirect` an address that has no page goes to the home page instead of the 404 page. */
+  errors?: { '404'?: { redirect?: boolean } }
   banner?: DocsJsonBanner
   navbar?: DocsJsonNavbar
-  /** Page-menu entries (`copy`, `view`, `chatgpt`, `claude`, `perplexity`) in display order. */
+  /** Page-menu entries (`copy`, `view`, `chatgpt`, `claude`, `perplexity`, `llms-full`, `mcp`, `cursor`, `vscode`) in display order. */
   contextual?: { options?: Array<string> }
   /** Hex brand colours per mode (six digits); `primary` fills buttons, `accent` links and highlights, `background` is the canvas. */
   colors?: Partial<Record<'light' | 'dark', { primary?: string; accent?: string; background?: string }>>
@@ -474,6 +489,7 @@ interface FrontmatterData {
   keywords?: Array<string>
   timeEstimate?: string
   lastUpdated?: string
+  last_updated?: string
   lastVerified?: string
   verifiedVersion?: string
   openapi?: unknown
@@ -488,6 +504,41 @@ interface FrontmatterData {
 }
 
 const frontmatterCache = new Map<string, FrontmatterData>()
+// Prepared metadata is release/source-scoped, never reader-scoped. Rejected or
+// partial loads are removed so a recovered authoritative source can retry.
+const sourceFrontmatterLoads = new WeakMap<object, Promise<ContentIndex>>()
+let preparedAssetIndex: ContentIndex | null = null
+let preparedAssetSource: object | null = null
+// Cache module loading only; select the current immutable source on each call.
+let contentSourceModule: Promise<typeof import('@/lib/content-source')> | undefined
+function loadContentSourceModule() {
+  return contentSourceModule ??= import('@/lib/content-source')
+}
+
+let observedFrontmatterMode: 'filesystem' | 'build' | 'assets' | undefined
+
+/** Match runtime-sources' explicit authored-files build phase, never an ASSETS error fallback. */
+function observeFrontmatterMode() {
+  const mode = process.env.THALLY_CONTENT_SOURCE?.trim().toLowerCase() !== 'assets'
+    ? 'filesystem' : process.env.THALLY_CONTENT_BUILD === '1' ? 'build' : 'assets'
+  if (observedFrontmatterMode !== mode) {
+    observedFrontmatterMode = mode
+    frontmatterCache.clear()
+    _allEntries = null
+    loadedEntriesPromise = null
+    hydratedContentIndex = null
+    sidebarCollectionsCache.clear()
+  }
+  return mode
+}
+
+function isAssetContent(): boolean {
+  return observeFrontmatterMode() === 'assets'
+}
+
+function publishedFrontmatterIndex(): ContentIndex | null {
+  return getContentIndex() ?? (isAssetContent() ? preparedAssetIndex : null)
+}
 
 /**
  * Returned (by identity) when no file backs a page id. Callers that only need
@@ -518,6 +569,7 @@ function frontmatterCandidates(pageId: string, locale?: string): Array<string> {
 }
 
 function readFrontmatter(pageId: string, locale?: string): FrontmatterData {
+  observeFrontmatterMode()
   const cacheKey = locale ? `${locale}:${pageId}` : pageId
   if (frontmatterCache.has(cacheKey)) {
     return frontmatterCache.get(cacheKey)!
@@ -532,7 +584,7 @@ function readFrontmatter(pageId: string, locale?: string): FrontmatterData {
   // build, and falling through to the compiled copy here would pin nav
   // titles and descriptions to the stale build (or, under a shared bundle,
   // to another site's content entirely).
-  const index = getContentIndex()
+  const index = publishedFrontmatterIndex()
   if (index) {
     for (const filePath of candidates) {
       const entry = index.pages[filePath]
@@ -544,6 +596,10 @@ function readFrontmatter(pageId: string, locale?: string): FrontmatterData {
     frontmatterCache.set(cacheKey, MISSING_FRONTMATTER)
     return MISSING_FRONTMATTER
   }
+
+  // Async consumers establish strict source metadata first. An unprepared
+  // synchronous assets consumer cannot recover authority from compiled bytes.
+  if (isAssetContent()) return MISSING_FRONTMATTER
 
   for (const filePath of candidates) {
     if (runtimeSourceExists(filePath)) {
@@ -646,13 +702,142 @@ function servedRootHref(href: string): string {
     : href
 }
 
+/**
+ * The docs.json redirects as the lookup `redirectedHref` needs, in order:
+ * the first exact source for each path, and the literal start of every
+ * pattern source, each with its place in the list. A pattern that goes on with
+ * a required parameter (`/docs/:slug`) takes a whole path segment after its
+ * start, so it cannot match the start itself.
+ */
+interface RedirectIndex {
+  exact: Map<string, { index: number; destination: string }>
+  patterns: Array<{ index: number; prefix: string; requiresSegment: boolean }>
+}
+
+const redirectIndexes = new WeakMap<Array<DocsJsonRedirect>, RedirectIndex>()
+
+function redirectKey(path: string): string {
+  return (path.replace(/\/+$/, '') || '/').toLowerCase()
+}
+
+/**
+ * What a chain of redirects can change in a query. Next writes a destination's
+ * query back out without encoding it (`stringifyQuery`) and the next request
+ * parses that text again: `+` becomes a space, `%41` becomes `A`, `&` splits a
+ * pair (and `=` splits a name), and a tab or line break is dropped from the URL.
+ * A link cannot copy that, so a chain whose query holds one of these is left alone.
+ */
+const QUERY_VALUE_CHANGES = /[%+&\t\r\n]/
+const QUERY_NAME_CHANGES = /[%+&=\t\r\n]/
+
+/** The characters path-to-regexp, which Next matches redirect sources with, reads as syntax; any other is literal. */
+const REDIRECT_SYNTAX = /[:*+?(){}\\]/
+
+/** Whether a path, already keyed, may be matched by a pattern source: never false where Next would match. */
+function couldMatch(pattern: RedirectIndex['patterns'][number], key: string): boolean {
+  if (!pattern.requiresSegment) return key.startsWith(pattern.prefix)
+  return key.startsWith(`${pattern.prefix}/`) && key.length > pattern.prefix.length + 1
+}
+
+function redirectIndex(redirects: Array<DocsJsonRedirect>): RedirectIndex {
+  const cached = redirectIndexes.get(redirects)
+  if (cached) return cached
+  const index: RedirectIndex = { exact: new Map(), patterns: [] }
+  redirects.forEach(({ source, destination }, position) => {
+    const syntax = source.search(REDIRECT_SYNTAX)
+    if (syntax >= 0) {
+      // Everything a pattern matches starts with its literal text, whatever the case. A parameter owns
+      // the `/` or `.` before it and may be optional, so the start stops short of those delimiters.
+      // A required parameter owns only the `/` right before it: any literal text ahead of that stays.
+      const requiresSegment = source[syntax - 1] === '/' && /^:\w+\+?(?:\/|$)/.test(source.slice(syntax))
+      const literal = source.slice(0, syntax).toLowerCase()
+      index.patterns.push({
+        index: position,
+        prefix: requiresSegment ? literal.slice(0, -1) : literal.replace(/[/.]+$/, ''),
+        requiresSegment,
+      })
+    } else if (!index.exact.has(redirectKey(source))) {
+      // Next applies the first redirect whose source matches.
+      index.exact.set(redirectKey(source), { index: position, destination })
+    }
+  })
+  redirectIndexes.set(redirects, index)
+  return index
+}
+
+/**
+ * Where a visit to `href` ends: an exact docs.json redirect source leads to its
+ * destination, and a destination that is itself a source leads on. The Next.js
+ * client router drops the fragment of a redirect it follows, so a link has to
+ * name the final address. A destination the site cannot link to, or a loop,
+ * leaves the page's own route as the link.
+ *
+ * Next applies the first redirect, in docs.json order, whose source matches,
+ * and only exact sources are indexed here. A pattern source listed before the
+ * exact one that could match the path might be the redirect that applies
+ * instead, so the link is left alone: better its own route, which Next resolves,
+ * than a guess at where a pattern leads. The same holds at the end of a chain,
+ * where a pattern that could match the last address might lead on.
+ *
+ * Each hop passes the query it was reached with on to its destination, whose
+ * own query wins on a duplicate key (`{ ...request.query, ...destination.query }`
+ * in Next's `prepareDestination`), so the link carries the merged query. Past
+ * the first hop, a query Next would re-read differently (`QUERY_VALUE_CHANGES`)
+ * leaves the link alone.
+ */
+function redirectedHref(href: string): string | undefined {
+  const redirects = docsConfig().redirects
+  if (!redirects?.length) return undefined
+  const { exact, patterns } = redirectIndex(redirects)
+  let target: string | undefined
+  let fragment = ''
+  let path = href
+  // A map keeps a duplicate key where it first appeared, as the object spread in Next does.
+  const query = new Map<string, Array<string>>()
+  let rewritten = false
+  const visited = new Set<string>()
+  // A chain ends at an address outside the site; no redirect of this site applies to it.
+  while (!/^https?:\/\//i.test(path)) {
+    const key = redirectKey(path)
+    const hit = exact.get(key)
+    // An earlier pattern that could match the path might be the redirect that applies, and where it
+    // leads is unknown. With no exact source at all, any pattern could be the one that applies.
+    const before = hit?.index ?? Infinity
+    if (patterns.some((pattern) => pattern.index < before && couldMatch(pattern, key))) return undefined
+    if (!hit) break
+    const next = hit.destination
+    if (!/^(?:https?:\/\/|\/(?![/\\]))/i.test(next) || visited.has(key)) return undefined
+    visited.add(key)
+    const hash = next.indexOf('#')
+    const location = hash < 0 ? next : next.slice(0, hash)
+    const search = location.indexOf('?')
+    target = search < 0 ? location : location.slice(0, search)
+    const own = new Map<string, Array<string>>()
+    for (const [name, value] of new URLSearchParams(search < 0 ? '' : location.slice(search + 1))) own.set(name, [...(own.get(name) ?? []), value])
+    for (const [name, values] of own) {
+      query.set(name, values)
+      if (QUERY_NAME_CHANGES.test(name) || values.some((value) => QUERY_VALUE_CHANGES.test(value))) rewritten = true
+    }
+    // A browser keeps the fragment across a redirect that names none.
+    if (hash >= 0) fragment = next.slice(hash)
+    path = target
+  }
+  if (target === undefined || (rewritten && visited.size > 1)) return undefined
+  const merged = new URLSearchParams()
+  for (const [name, values] of query) for (const value of values) merged.append(name, value)
+  return target + (merged.size ? `?${merged}` : '') + fragment
+}
+
 function buildDocEntryFromPageId(pageId: string, indexedFrontmatter?: FrontmatterData): DocEntry {
   const fm = indexedFrontmatter ?? readFrontmatter(pageId)
   const slug = pageId === 'introduction' ? [] : pageId.split('/').filter(Boolean)
   const href = slug.length ? `/${slug.join('/')}` : servedRootHref('/')
   const title = fm.title ?? deriveTitleFromSlug(pageId)
   const api = pageApiMetadata(fm)
-  return {
+  const index = publishedFrontmatterIndex()
+  const filePath = frontmatterCandidates(pageId).find((candidate) => index ? Boolean(index.pages[candidate]) : runtimeSourceExists(candidate))
+  const automatic = filePath ? runtimeSourcePageUpdate(filePath) : undefined
+  return withPageUpdate({
     id: pageId,
     title,
     headingTitle: typeof fm.headingTitle === 'string' && fm.headingTitle.trim() ? fm.headingTitle.trim() : undefined,
@@ -670,10 +855,16 @@ function buildDocEntryFromPageId(pageId: string, indexedFrontmatter?: Frontmatte
     verifiedVersion: fm.verifiedVersion,
     noindex: fm.noindex,
     hidden: fm.hidden,
-    access: parsePageAccess(fm as Record<string, unknown>),
+    access: fm === MISSING_FRONTMATTER ? MALFORMED_PAGE_ACCESS : parsePageAccess(fm as Record<string, unknown>),
     ...(api.openapi ? { openapi: api.openapi } : {}),
     ...(api.manual ? { manualTarget: api.manual } : {}),
-  }
+  }, fm, automatic)
+}
+
+/** Preserve a customer-provided legacy date fallback while unifying metadata. */
+function withPageUpdate(entry: DocEntry, frontmatter: FrontmatterData, automatic?: PageUpdateMetadata): DocEntry {
+  const pageUpdate = resolvePageUpdate({ ...frontmatter, lastUpdated: entry.lastUpdated }, automatic)
+  return pageUpdate ? { ...entry, lastUpdated: pageUpdate.date, pageUpdate } : entry
 }
 
 // ---------------------------------------------------------------------------
@@ -687,8 +878,8 @@ let _allEntries: Array<DocEntry> | null = null
 // ---------------------------------------------------------------------------
 
 /**
- * A page whose `openapi:` frontmatter resolves only to hidden or excluded
- * operations 404s (see the docs page route), so no listing may offer it. The
+ * A page whose `openapi:` frontmatter resolves only to excluded operations
+ * 404s (see the docs page route), so no listing may offer it. The
  * build decides this with the route's own lookup, spec prefixes included, and
  * records the withheld page ids (see `UNPUBLISHED_PAGES_FILE`). Self-hosted
  * builds read that record synchronously from the embedded sources, so the
@@ -719,7 +910,7 @@ function recordedUnpublishedPages(): ReadonlySet<string> {
 }
 
 /**
- * False for a page whose documented operation is hidden or excluded. A
+ * False for a page whose documented operation is excluded. A
  * secondary-locale route renders its own translation when one exists (the
  * build records it as `<locale>/<id>`) and the primary page otherwise, so
  * `locale` judges the file that route would render.
@@ -734,6 +925,7 @@ export function isDocPublished(pageId: string, locale?: string): boolean {
 }
 
 let assetRecordPromise: Promise<void> | undefined
+const publishedRecordLoads = new WeakMap<object, Promise<ReadonlySet<string>>>()
 
 /**
  * Awaited by every async loader and route that lists or serves pages. A no-op
@@ -743,19 +935,62 @@ let assetRecordPromise: Promise<void> | undefined
 export function ensureDocPublication(): Promise<void> {
   // Same test as `isRemoteContentSource`, inline so this module stays free of the content-source providers.
   if (process.env.THALLY_CONTENT_SOURCE?.trim().toLowerCase() !== 'assets') return Promise.resolve()
-  assetRecordPromise ??= (async () => {
+  if (assetRecordPromise) return assetRecordPromise
+  let failed = false
+  const pending = (async () => {
     try {
-      const { getContentSource } = await import('@/lib/content-source')
+      const { getContentSource } = await loadContentSourceModule()
       const file = await getContentSource().read(UNPUBLISHED_PAGES_FILE)
       assetRecord = file ? parseRecord(String(file.content)) : new Set()
     } catch {
+      failed = true
       assetRecord = new Set()
     }
     _allEntries = null
     loadedEntriesPromise = null
     sidebarCollectionsCache.clear()
   })()
-  return assetRecordPromise
+  assetRecordPromise = pending
+  void pending.then(() => {
+    if (failed && assetRecordPromise === pending) assetRecordPromise = undefined
+  })
+  return pending
+}
+
+/** Require a release-backed publication record before exposing current bodies to AI. */
+export async function ensureAuthoritativeDocPublication(): Promise<void> {
+  const { getContentSource } = await loadContentSourceModule()
+  const source = getContentSource()
+  if (source.kind !== 'assets') return ensureDocPublication()
+  // An older ordinary read may still be installing an embedded/empty fallback.
+  // Finish it first, then replace that state only with a strict release read.
+  await ensureDocPublication()
+  let pending = publishedRecordLoads.get(source)
+  if (!pending) {
+    pending = (async () => {
+      const { publishedContentUnavailable } = await import('@/lib/content-source/errors')
+      if (!source.readPublished) throw publishedContentUnavailable()
+      const file = await source.readPublished(UNPUBLISHED_PAGES_FILE)
+      if (!file) return new Set<string>()
+      let value: unknown
+      try { value = JSON.parse(file.content) } catch { throw publishedContentUnavailable() }
+      if (!Array.isArray(value) || value.some((id) => typeof id !== 'string')) throw publishedContentUnavailable()
+      return new Set<string>(value)
+    })()
+    publishedRecordLoads.set(source, pending)
+    void pending.catch(() => {
+      if (publishedRecordLoads.get(source) === pending) publishedRecordLoads.delete(source)
+    })
+  }
+  const record = await pending
+  // A strict success supersedes any retryable ordinary fallback attempt.
+  assetRecordPromise = Promise.resolve()
+  if (assetRecord !== record) {
+    assetRecord = record
+    _allEntries = null
+    loadedEntriesPromise = null
+    sidebarCollectionsCache.clear()
+  }
 }
 
 /** Locale directories are reserved even when Cloud selects them after build. */
@@ -774,7 +1009,8 @@ export function isLocaleDirectory(segment: string): boolean {
 /** Every page that has an .mdx file under src/content (default locale only). */
 function getAllContentPageIds(): Array<string> {
   const localeCodes = localeDirectoryCodes()
-  return listRuntimeSources(CONTENT_ROOT)
+  return (publishedFrontmatterIndex() ? Object.keys(publishedFrontmatterIndex()!.pages) : listRuntimeSources(CONTENT_ROOT))
+    .filter((filePath) => filePath.startsWith(`${CONTENT_ROOT}/`))
     .filter((filePath) => filePath.endsWith('.mdx'))
     .map((filePath) => filePath.slice(`${CONTENT_ROOT}/`.length, -'.mdx'.length))
     .filter((relativePath) => !localeCodes.has((relativePath.split('/')[0] ?? '').toLowerCase()))
@@ -783,6 +1019,7 @@ function getAllContentPageIds(): Array<string> {
 }
 
 function getAllDocEntries(): Array<DocEntry> {
+  observeFrontmatterMode()
   const config = docsConfig()
   if (_allEntries) return _allEntries
 
@@ -892,42 +1129,6 @@ export function getPageAccess(pageId: string, locale?: string): PageAccess {
   return mergePageAccess(primary, parsePageAccess(localizedData as Record<string, unknown>))
 }
 
-/** Parse one file's access frontmatter; unreadable frontmatter is malformed (closed). */
-function accessFromSource(raw: string): PageAccess {
-  try {
-    return parsePageAccess(parseFrontmatter(raw).data)
-  } catch {
-    return MALFORMED_PAGE_ACCESS
-  }
-}
-
-/**
- * Access read from the active ContentSource — the same files page bodies are
- * rendered from. Used when an assets release has no content index (local
- * `THALLY_CONTENT_SOURCE=assets` builds, or an index that failed to load):
- * the compiled maps are empty there, so "not in the index" would otherwise
- * read as "page does not exist" and deny every page. A file the content
- * source cannot read either is still denied.
- */
-async function loadPageAccessFromContentSource(pageId: string, locale?: string): Promise<PageAccess> {
-  const { getContentSource } = await import('@/lib/content-source')
-  const source = getContentSource()
-  const readFirst = async (paths: Array<string>) => {
-    for (const filePath of paths) {
-      const file = await source.read(filePath)
-      if (file) return String(file.content)
-    }
-    return null
-  }
-  const primary = await readFirst([`${CONTENT_ROOT}/${pageId}.mdx`, `${CONTENT_ROOT}/${pageId}/index.mdx`])
-  if (primary === null) return MALFORMED_PAGE_ACCESS
-  const primaryAccess = accessFromSource(primary)
-  if (!locale || locale === (getI18nConfig()?.defaultLocale ?? 'en')) return primaryAccess
-  const translation = await readFirst([`${CONTENT_ROOT}/${locale}/${pageId}.mdx`, `${CONTENT_ROOT}/${locale}/${pageId}/index.mdx`])
-  // Like readFrontmatter, a missing translation means the route renders the primary page.
-  return translation === null ? primaryAccess : mergePageAccess(primaryAccess, accessFromSource(translation))
-}
-
 /**
  * Request-time access for `pageId`, in three cases:
  * - a content index is available: it is authoritative (a page missing from it
@@ -939,16 +1140,7 @@ async function loadPageAccessFromContentSource(pageId: string, locale?: string):
  */
 export async function loadPageAccess(pageId: string, locale?: string): Promise<PageAccess> {
   if (!isSafePageId(pageId, locale)) return MALFORMED_PAGE_ACCESS
-  await ensureDocPublication()
-  const index = await loadContentIndex()
-  if (index) {
-    hydrateContentIndex(index)
-    return getPageAccess(pageId, locale)
-  }
-  // Same test as `isRemoteContentSource`, inline so this module stays free of the content-source providers.
-  if (process.env.THALLY_CONTENT_SOURCE?.trim().toLowerCase() === 'assets') {
-    return loadPageAccessFromContentSource(pageId, locale)
-  }
+  await ensurePublishedFrontmatter()
   return getPageAccess(pageId, locale)
 }
 
@@ -994,7 +1186,72 @@ function hydrateContentIndex(index: ContentIndex): void {
   // using the authoritative release frontmatter now cached by content-index.
   frontmatterCache.clear()
   _allEntries = null
+  loadedEntriesPromise = null
   sidebarCollectionsCache.clear()
+}
+
+/** Establish one authoritative metadata view for entries, access and navigation. */
+async function ensurePublishedFrontmatter(): Promise<ContentIndex | null> {
+  const mode = observeFrontmatterMode()
+  await ensureDocPublication()
+  // build:cloudflare already grants runtime-sources access to the local authored
+  // files for prerendering. No such flag/bypass is installed in emitted Workers.
+  if (mode === 'build') return null
+  const index = await loadContentIndex()
+  if (index) {
+    hydrateContentIndex(index)
+    return index
+  }
+  if (!isAssetContent()) return null
+  const { getContentSource } = await loadContentSourceModule()
+  const { publishedContentUnavailable } = await import('@/lib/content-source/errors')
+  const source = getContentSource()
+  if (preparedAssetSource !== source) {
+    preparedAssetSource = source
+    preparedAssetIndex = null
+    frontmatterCache.clear()
+    _allEntries = null
+    loadedEntriesPromise = null
+    sidebarCollectionsCache.clear()
+  }
+  let pending = sourceFrontmatterLoads.get(source)
+  if (!pending) {
+    pending = (async () => {
+      // list() may use compiled fallback on a failed manifest. Strict publication
+      // authority must precede even accepting an empty source enumeration.
+      await ensureAuthoritativeDocPublication()
+      if (!source.readPublished) throw publishedContentUnavailable()
+      const pages: ContentIndex['pages'] = {}
+      for (const filePath of await source.list(CONTENT_ROOT)) {
+        if (!filePath.startsWith(`${CONTENT_ROOT}/`) || !filePath.endsWith('.mdx')) continue
+        const file = await source.readPublished(filePath)
+        if (!file) throw publishedContentUnavailable()
+        let data: Record<string, unknown>
+        try { data = parseFrontmatter(file.content).data }
+        catch { data = { [FRONTMATTER_ERROR_MARKER]: true } }
+        pages[filePath] = { data, modifiedAtMs: file.modifiedAtMs, ...(file.pageUpdate ? { pageUpdate: file.pageUpdate } : {}) }
+      }
+      return { version: 1 as const, pages }
+    })()
+    sourceFrontmatterLoads.set(source, pending)
+    void pending.catch(() => {
+      if (sourceFrontmatterLoads.get(source) === pending) sourceFrontmatterLoads.delete(source)
+    })
+  }
+  const prepared = await pending
+  // A superseded invocation cannot install metadata for another source. Close
+  // this read; a fresh caller can retry without an unbounded identity-churn loop.
+  if (preparedAssetSource !== source || getContentSource() !== source) throw publishedContentUnavailable()
+  // Another request may recover the real index while source reads are pending.
+  // Its newer authority wins; late fallback completion cannot reinstall old views.
+  const recovered = getContentIndex()
+  if (recovered) {
+    hydrateContentIndex(recovered)
+    return recovered
+  }
+  preparedAssetIndex = prepared
+  hydrateContentIndex(prepared)
+  return prepared
 }
 
 function defaultLocalePageIds(index: ContentIndex): Array<string> {
@@ -1012,7 +1269,7 @@ function indexedFrontmatter(index: ContentIndex, pageId: string): FrontmatterDat
     const entry = index.pages[filePath]
     if (entry) return entry.data as FrontmatterData
   }
-  return {}
+  return MISSING_FRONTMATTER
 }
 
 /**
@@ -1026,13 +1283,17 @@ export async function loadDocEntries(reader: ReaderContext = ANONYMOUS_READER): 
 
 /** Every published entry, before reader visibility. Never returned to callers. */
 async function loadPublishedDocEntries(): Promise<Array<DocEntry>> {
-  await ensureDocPublication()
   docsConfig()
+  // A previously missing index can recover in the same isolate. Never return
+  // a cached embedded listing before checking current release metadata.
+  await ensurePublishedFrontmatter()
+  // An access-only request can hydrate a recovered index before this await's
+  // continuation runs. Select current authority now; no await separates this
+  // snapshot from synchronous enumeration and entry-cache installation.
+  const index = publishedFrontmatterIndex()
   if (loadedEntriesPromise) return loadedEntriesPromise
   loadedEntriesPromise = (async () => {
-    const index = await loadContentIndex()
     if (!index) return getAllDocEntries()
-    hydrateContentIndex(index)
     const seen = new Set<string>()
     const ids: Array<string> = []
     const add = (id: string) => {
@@ -1081,16 +1342,19 @@ function resolveNavItem(
   groupPath?: Array<string>,
 ): NavigationItem {
   const fm = readFrontmatter(pageId, locale)
+  const api = pageApiMetadata(fm)
+  const method = api.openapi ? (api.openapi.webhook ? 'HOOK' : api.openapi.method.toUpperCase()) : api.manual?.method
   const slug = pageId === 'introduction' ? [] : pageId.split('/').filter(Boolean)
   const baseHref = slug.length ? `/${slug.join('/')}` : '/'
-  const operation = pageApiMetadata(fm).openapi
   const href = servedRootHref(locale ? (baseHref === '/' ? `/${locale}` : `/${locale}${baseHref}`) : baseHref)
+  const redirectTo = redirectedHref(href)
   return {
     id: slugifyId(pageId) || 'introduction',
     title: fm.navTitle ?? fm.title ?? deriveTitleFromSlug(pageId),
+    ...(method ? { method } : {}),
     href,
+    ...(redirectTo ? { redirectTo } : {}),
     badge: fm.badge,
-    ...(operation ? { method: operation.webhook ? 'HOOK' : operation.method.toUpperCase() } : {}),
     ...(typeof fm.icon === 'string' && fm.icon ? { icon: fm.icon } : {}),
     ...(fm.iconType ? { iconType: fm.iconType } : {}),
     description: fm.description,
@@ -1107,11 +1371,12 @@ function buildNavigationGroup(
   ancestors: Array<string> = [],
   locale: string | undefined,
   isVisible: PageVisibility,
+  hiddenItems: Array<NavigationItem>,
 ): NavigationGroup | null {
   if (group.hidden) return null
 
   const groupPath = [...ancestors, group.group].filter(Boolean)
-  const nodes = buildNavigationNodes(group.pages, indexPath, groupPath, locale, isVisible)
+  const nodes = buildNavigationNodes(group.pages, indexPath, groupPath, locale, isVisible, hiddenItems)
   if (nodes.length === 0) return null
 
   return {
@@ -1129,18 +1394,21 @@ function buildNavigationNodes(
   ancestors: Array<string>,
   locale: string | undefined,
   isVisible: PageVisibility,
+  hiddenItems: Array<NavigationItem>,
 ): Array<NavigationNode> {
   return pages.flatMap<NavigationNode>((page, index) => {
     if (typeof page === 'string') {
-      // Fern and some legacy docs configs list pages that are reachable by
-      // direct link but explicitly hidden from the rendered sidebar.
-      if (readFrontmatter(page, locale).hidden) return []
       if (!isDocPublished(page, locale)) return []
       // A page the reader may not open must not leak its title either.
       if (!isVisible(page, locale)) return []
-      return [{ type: 'page', item: resolveNavItem(page, locale, ancestors) }]
+      const item = resolveNavItem(page, locale, ancestors)
+      // Fern, Mintlify and some legacy docs configs list pages that are
+      // reachable by direct link but hidden from the rendered sidebar. The tab
+      // that lists one still owns it.
+      if (readFrontmatter(page, locale).hidden) { hiddenItems.push(item); return [] }
+      return [{ type: 'page', item }]
     }
-    const child = buildNavigationGroup(page, [...indexPath, index], ancestors, locale, isVisible)
+    const child = buildNavigationGroup(page, [...indexPath, index], ancestors, locale, isVisible, hiddenItems)
     return child ? [{ type: 'group', group: child }] : []
   })
 }
@@ -1158,6 +1426,7 @@ const sidebarCollectionsCache = new Map<string, Array<SidebarCollection>>()
  * reader may not open are omitted, and groups left empty disappear.
  */
 export function getSidebarCollections(locale?: string, reader: ReaderContext = ANONYMOUS_READER): Array<SidebarCollection> {
+  observeFrontmatterMode()
   const config = docsConfig()
   const policy = getReaderAuthConfig()
   const cacheKey = `${locale ?? '__default__'}\u0001${readerVisibilityKey(reader, policy)}`
@@ -1170,7 +1439,7 @@ export function getSidebarCollections(locale?: string, reader: ReaderContext = A
   // be shown, so the access rules decide (a translation without its primary
   // page is closed).
   const isVisible: PageVisibility = (pageId, pageLocale) =>
-    (readFrontmatter(pageId) === MISSING_FRONTMATTER &&
+    (!isAssetContent() && readFrontmatter(pageId) === MISSING_FRONTMATTER &&
       (!pageLocale || readFrontmatter(pageId, pageLocale) === MISSING_FRONTMATTER)) ||
     canReaderAccessPage(getPageAccess(pageId, pageLocale), reader, policy)
 
@@ -1182,8 +1451,9 @@ export function getSidebarCollections(locale?: string, reader: ReaderContext = A
     .map((tab) => {
       const id = tabCollectionId(tab.tab)
       const groups = tab.groups ?? []
+      const hiddenItems: Array<NavigationItem> = []
       const groupSections = groups.flatMap((group, index) => {
-        const tree = buildNavigationGroup(group, [index], [], locale, isVisible)
+        const tree = buildNavigationGroup(group, [index], [], locale, isVisible, hiddenItems)
         if (!tree) return []
         return [{
           id: tree.id,
@@ -1197,7 +1467,7 @@ export function getSidebarCollections(locale?: string, reader: ReaderContext = A
         }]
       })
       const rootNodes = tab.pages
-        ? buildNavigationNodes(tab.pages, [groups.length], [], locale, isVisible)
+        ? buildNavigationNodes(tab.pages, [groups.length], [], locale, isVisible, hiddenItems)
         : []
       const sections = [
         ...(rootNodes.length > 0 ? [{
@@ -1216,6 +1486,7 @@ export function getSidebarCollections(locale?: string, reader: ReaderContext = A
         description: tab.description,
         icon: tab.icon,
         sections,
+        ...(hiddenItems.length > 0 ? { hiddenItems } : {}),
         href: tab.href,
         api: tab.api,
       }
@@ -1232,9 +1503,7 @@ export function getSidebarCollections(locale?: string, reader: ReaderContext = A
  * too large for a Worker text binding.
  */
 export async function loadSidebarCollections(locale?: string, reader: ReaderContext = ANONYMOUS_READER): Promise<Array<SidebarCollection>> {
-  await ensureDocPublication()
-  const index = await loadContentIndex()
-  if (index) hydrateContentIndex(index)
+  await ensurePublishedFrontmatter()
   return getSidebarCollections(locale, reader)
 }
 
@@ -1310,33 +1579,43 @@ function navigationGroupParts(section: NavigationSection, item: NavigationItem):
   return section.id?.startsWith('nav-root-') ? [] : [section.title]
 }
 
-export function getBreadcrumbs(currentHref: string, reader: ReaderContext = ANONYMOUS_READER): Array<BreadcrumbItem> {
-  const collections = getSidebarCollections(navigationLocaleForHref(currentHref), reader)
-
+/**
+ * The tab, authored group path and entry that own `href`: the first tab that
+ * lists it in its sidebar. A page its frontmatter hides is not listed there,
+ * but the tab that lists it in navigation still owns it.
+ */
+function findNavigationOwner(collections: Array<SidebarCollection>, href: string) {
   for (const collection of collections) {
     for (const section of collection.sections) {
-      const match = section.items.find((item) => item.href === currentHref)
-      if (match) {
-        const crumbs: Array<BreadcrumbItem> = []
-        // Tab level
-        const firstPageHref = collection.sections[0]?.items[0]?.href
-        crumbs.push({ label: collection.label, href: firstPageHref })
-        // Group level follows the authored recursive path without flattening
-        // those groups into duplicate visual sections.
-        // A group named after its tab (e.g. "Get started" › "Get started")
-        // would stutter — collapse consecutive duplicate labels.
-        const groupParts = navigationGroupParts(section, match)
-        for (const part of groupParts) {
-          if (crumbs[crumbs.length - 1]?.label !== part) crumbs.push({ label: part })
-        }
-        // Current page
-        crumbs.push({ label: match.title })
-        return crumbs
-      }
+      const item = section.items.find((candidate) => candidate.href === href)
+      if (item) return { collection, item, groupPath: navigationGroupParts(section, item) }
     }
   }
+  for (const collection of collections) {
+    const item = collection.hiddenItems?.find((candidate) => candidate.href === href)
+    if (item) return { collection, item, groupPath: item.groupPath ?? [] }
+  }
+  return undefined
+}
 
-  return []
+export function getBreadcrumbs(currentHref: string, reader: ReaderContext = ANONYMOUS_READER): Array<BreadcrumbItem> {
+  const owner = findNavigationOwner(getSidebarCollections(navigationLocaleForHref(currentHref), reader), currentHref)
+  if (!owner) return []
+
+  const crumbs: Array<BreadcrumbItem> = []
+  // Tab level
+  const firstPageHref = owner.collection.sections[0]?.items[0]?.href
+  crumbs.push({ label: owner.collection.label, href: firstPageHref })
+  // Group level follows the authored recursive path without flattening
+  // those groups into duplicate visual sections.
+  // A group named after its tab (e.g. "Get started" › "Get started")
+  // would stutter — collapse consecutive duplicate labels.
+  for (const part of owner.groupPath) {
+    if (crumbs[crumbs.length - 1]?.label !== part) crumbs.push({ label: part })
+  }
+  // Current page
+  crumbs.push({ label: owner.item.title })
+  return crumbs
 }
 
 /**
@@ -1353,13 +1632,7 @@ export function getNavCategory(currentHref: string, reader: ReaderContext = ANON
 
 /** Every authored group above the page, outermost first; empty outside any group. */
 export function getNavGroupPath(currentHref: string, reader: ReaderContext = ANONYMOUS_READER): Array<string> {
-  for (const collection of getSidebarCollections(navigationLocaleForHref(currentHref), reader)) {
-    for (const section of collection.sections) {
-      const item = section.items.find((candidate) => candidate.href === currentHref)
-      if (item) return [...navigationGroupParts(section, item)]
-    }
-  }
-  return []
+  return [...(findNavigationOwner(getSidebarCollections(navigationLocaleForHref(currentHref), reader), currentHref)?.groupPath ?? [])]
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,29 +1659,15 @@ export function getNavContext(pageId: string, locale?: string, reader: ReaderCon
   const breadcrumb = getBreadcrumbs(href, reader)
 
   // Find which tab and group this page belongs to
-  const collections = getSidebarCollections(locale, reader)
-  let tabName = ''
-  let groupPath: Array<string> = []
+  const owner = findNavigationOwner(getSidebarCollections(locale, reader), href)
+  const groupPath = [...(owner?.groupPath ?? [])]
 
-  outer: for (const collection of collections) {
-    for (const section of collection.sections) {
-      const item = section.items.find((candidate) => candidate.href === href)
-      if (item) {
-        tabName = collection.label
-        groupPath = [...navigationGroupParts(section, item)]
-        break outer
-      }
-    }
-  }
-
-  return { tab: tabName, group: groupPath.at(-1) ?? '', groupPath, prev, next, breadcrumb }
+  return { tab: owner?.collection.label ?? '', group: groupPath.at(-1) ?? '', groupPath, prev, next, breadcrumb }
 }
 
 /** Async managed-release twin of {@link getNavContext}. */
 export async function loadNavContext(pageId: string, locale?: string, reader: ReaderContext = ANONYMOUS_READER): Promise<NavContext> {
-  await ensureDocPublication()
-  const index = await loadContentIndex()
-  if (index) hydrateContentIndex(index)
+  await ensurePublishedFrontmatter()
   return getNavContext(pageId, locale, reader)
 }
 
@@ -1558,6 +1817,11 @@ export function getRedirectsConfig(): Array<DocsJsonRedirect> {
   return docsConfig().redirects ?? []
 }
 
+/** Whether docs.json sets `errors.404.redirect`: an address with no page goes to the home page instead of the 404 page. */
+export function getNotFoundRedirect(): boolean {
+  return docsConfig().errors?.['404']?.redirect === true
+}
+
 /** Raw, unvalidated `integrations` block; callers must run it through `resolveAnalyticsConfig`. */
 export function getIntegrationsConfig(): unknown {
   return docsConfig().integrations
@@ -1642,4 +1906,11 @@ export function getContentIconTone(): ContentIconTone {
  */
 export function getIconLibrary(): IconLibrary {
   return resolveIconLibrary(docsConfig().icons?.library)
+}
+
+
+
+/** Internal, bounded per-page date lookup shared by reader and machine projections. */
+export function getDocPageUpdate(pageId: string): PageUpdateMetadata | undefined {
+  return isSafePageId(pageId) ? buildDocEntryFromPageId(pageId).pageUpdate : undefined
 }
