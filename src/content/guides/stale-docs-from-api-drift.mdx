@@ -1,0 +1,81 @@
+---
+title: Find the docs pages an API change made stale
+description: Turn a Schema-Watch breaking-change report into the exact API reference pages that no longer match your API, using the docs index your Thally site already publishes.
+lastVerified: "2026-12-02"
+---
+
+A breaking API change rarely arrives with a docs update. It can come from another repository, a config flag, or an upstream service, and the reference page keeps describing the old response. This guide maps each change Schema-Watch detects to the Thally API reference page that documents it, so you know exactly which pages to fix.
+
+It uses two things you already have:
+
+- The SARIF file from `schema-watch check --sarif`, which names every changed operation and field.
+- The docs index your Thally site serves at `/api/docs-index`, which lists every API reference page with its method, path, and URL.
+
+<Note>
+This works with any Thally site that has an OpenAPI-generated API reference. The examples use this site's own [local dashboard API](/api/introduction).
+</Note>
+
+## Map changes to pages
+
+<Steps>
+<Step title="Produce the SARIF report">
+Run the check from the [CI guide](/guides/ci-contract-check) with `--sarif`:
+
+```bash
+npx schema-watch check --contract contract.json \
+  --baseline .schema-watch/baseline.json --sarif schema-watch.sarif
+```
+</Step>
+<Step title="Map it to your API reference">
+Run [`stale-docs.mjs`](https://github.com/HenryMorganDibie/schema-watch-docs/blob/main/scripts/stale-docs.mjs) with your site's docs index. Set `--strip-prefix` to the path in your OpenAPI `servers` URL, here `/api`:
+
+```bash
+node scripts/stale-docs.mjs --sarif schema-watch.sarif \
+  --index https://schema-watch.thally.app/api/docs-index \
+  --strip-prefix /api --report stale-docs.md
+```
+</Step>
+<Step title="Read the report">
+Each row is a page that no longer matches the API, with the changes that made it stale:
+
+```text
+## 2 API reference page(s) are now stale
+
+| Page                    | Operation       | What changed                                      |
+| List detected changes   | GET /changes    | BREAKING response: [].affectedFiles was removed   |
+| List captured endpoints | GET /endpoints  | BREAKING response: [].latestSeverity was removed  |
+|                         |                 | BREAKING response: [].changeCount: number → string |
+```
+
+Operations that didn't change are not listed. Changes on endpoints your reference doesn't cover appear under a separate heading, so gaps in the docs show up too.
+</Step>
+</Steps>
+
+You know it works when the script exits with `1` and the report links to the pages you expect. It exits with `0` when no documented operation changed, and `2` when an input is missing or invalid.
+
+## Run it in CI
+
+Add the step after `schema-watch check` in your workflow. Writing the report to the job summary puts the stale pages on the pull request's checks page:
+
+```yaml
+- name: Find stale API reference pages
+  if: always()
+  run: |
+    node scripts/stale-docs.mjs --sarif schema-watch.sarif \
+      --index https://your-site.thally.app/api/docs-index \
+      --strip-prefix /api --report stale-docs.md || true
+    cat stale-docs.md >> "$GITHUB_STEP_SUMMARY"
+```
+
+This site runs the whole flow on every change and weekly in [`stale-docs-demo.sh`](https://github.com/HenryMorganDibie/schema-watch-docs/blob/main/scripts/stale-docs-demo.sh). A mock of the dashboard API serves the documented responses, then drifts. Schema-Watch catches the drift, and the script must flag exactly the two affected pages against the live docs index.
+
+## Troubleshooting
+
+<AccordionGroup>
+<Accordion title="Every change is listed as not covered by the docs">
+The API's base path is still on the Schema-Watch paths. Set `--strip-prefix` to the path part of your OpenAPI `servers` URL, for example `/api` for `http://localhost:4561/api`.
+</Accordion>
+<Accordion title="The docs index has no API operations to match against">
+The site has no OpenAPI-generated reference, or the URL is wrong. Open `/api/docs-index` on your site and check that it lists entries with `"type": "api_operation"`.
+</Accordion>
+</AccordionGroup>

@@ -35,7 +35,8 @@
         {
           "group": "Guides",
           "pages": [
-            "guides/ci-contract-check"
+            "guides/ci-contract-check",
+            "guides/stale-docs-from-api-drift"
           ]
         },
         {
