@@ -1,0 +1,77 @@
+# Watches for drift between this site and the current Thally starter.
+# The framework updater never refreshes .github/** (userOwnedNeverOverwrite), so
+# CI can fall behind and make every update fail. This keeps one tracking issue
+# open while anything needs attention, and closes it once the site is back in sync.
+name: Thally drift
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/**"
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  checks: read
+
+concurrency:
+  group: thally-drift
+  cancel-in-progress: true
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out the current public starter
+        uses: actions/checkout@v4
+        with:
+          repository: thallylabs/starter
+          path: .thally-starter
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Compare with the starter
+        id: drift
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          node .github/scripts/thally-drift.mjs .thally-starter --report drift-report.md
+          code=$?
+          set -e
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          cat drift-report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$code" -eq 2 ]; then exit 1; fi
+
+      - name: Open, update or close the tracking issue
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODE: ${{ steps.drift.outputs.code }}
+        run: |
+          title="Thally drift: this site is out of step with the current starter"
+          number=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            --jq ".[] | select(.pull_request == null and .title == \"$title\") | .number" | head -n1)
+          if [ "$CODE" = "1" ]; then
+            if [ -n "$number" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -F body=@drift-report.md > /dev/null
+              echo "Updated issue #$number"
+            else
+              gh api -X POST "repos/$GITHUB_REPOSITORY/issues" -f title="$title" -F body=@drift-report.md --jq '"Opened issue #\(.number)"'
+            fi
+          elif [ -n "$number" ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$number/comments" -f body="Back in sync with the current starter. Closing." > /dev/null
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -f state=closed > /dev/null
+            echo "Closed issue #$number"
+          else
+            echo "In sync; nothing to do."
+          fi
