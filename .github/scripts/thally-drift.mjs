@@ -108,7 +108,7 @@ if (!repo || !process.env.GH_TOKEN) {
     if (failed.length) {
       findings.push({
         title: `Framework update #${pr.number} is failing`,
-        detail: `[#${pr.number}](${pr.html_url}) fails: ${failed.map((n) => `\`${n}\``).join(", ")}. If the failure is in CI tooling, sync the files listed above first.`,
+        detail: `[#${pr.number}](${pr.html_url}) fails: ${failed.map((n) => `\`${n}\``).join(", ")}. ${behind.length || missing.length ? "Sync the CI files listed above first; they are the usual cause." : "Open the failing check's log to see whether the update or the site content is at fault."}`,
       });
     }
   }
