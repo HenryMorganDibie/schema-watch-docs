@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "note": "Snapshot of the API operations in https://schema-watch.thally.app/api/docs-index, for offline runs.",
+  "pages": [
+    { "type": "api_operation", "id": "default/endpoints/endpointid/changes/changeid/ack/post", "title": "Acknowledge a change", "url": "https://schema-watch.thally.app/api/default/endpoints/endpointid/changes/changeid/ack/post", "method": "POST", "path": "/endpoints/{endpointId}/changes/{changeId}/ack" },
+    { "type": "api_operation", "id": "default/endpoints/endpointid/changes/get", "title": "List changes for one endpoint", "url": "https://schema-watch.thally.app/api/default/endpoints/endpointid/changes/get", "method": "GET", "path": "/endpoints/{endpointId}/changes" },
+    { "type": "api_operation", "id": "default/changes/get", "title": "List detected changes", "url": "https://schema-watch.thally.app/api/default/changes/get", "method": "GET", "path": "/changes" },
+    { "type": "api_operation", "id": "default/endpoints/get", "title": "List captured endpoints", "url": "https://schema-watch.thally.app/api/default/endpoints/get", "method": "GET", "path": "/endpoints" },
+    { "type": "api_operation", "id": "default/health/get", "title": "Check that the dashboard API is running", "url": "https://schema-watch.thally.app/api/default/health/get", "method": "GET", "path": "/health" }
+  ]
+}

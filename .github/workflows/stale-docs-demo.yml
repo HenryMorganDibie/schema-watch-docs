@@ -1,0 +1,37 @@
+# Proves the "Find the docs pages an API change made stale" guide end to end,
+# against the live docs index this Thally site publishes.
+name: Stale docs from API drift
+
+on:
+  pull_request:
+    paths:
+      - "scripts/stale-docs*"
+      - "scripts/fixtures/**"
+      - "src/content/guides/stale-docs-from-api-drift.mdx"
+      - "openapi.yaml"
+      - ".github/workflows/stale-docs-demo.yml"
+  push:
+    branches: [main]
+    paths:
+      - "scripts/stale-docs*"
+      - "openapi.yaml"
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Live docs index
+        run: bash scripts/stale-docs-demo.sh https://schema-watch.thally.app/api/docs-index
+      - name: Offline snapshot
+        run: bash scripts/stale-docs-demo.sh
