@@ -18,6 +18,8 @@
  */
 
 import type { SearchContentProjection } from '@thallylabs/core/search'
+import type { PageUpdateMetadata } from '@/lib/page-update'
+import type { PreparedRetrievalContent } from '@/lib/search/prepared-content-contract'
 
 export type ContentSourceKind = 'filesystem' | 'assets'
 
@@ -28,6 +30,8 @@ export interface ContentSourceFile {
    * comparisons (translation staleness), never as a wall-clock timestamp.
    */
   modifiedAtMs: number
+  /** Hash-bound source/publication provenance, independent of observation mtimes. */
+  pageUpdate?: PageUpdateMetadata
 }
 
 export interface ContentSource {
@@ -36,10 +40,14 @@ export interface ContentSource {
   exists(projectPath: string): Promise<boolean>
   /** Read one file, null when absent; transient service failures may reject. */
   read(projectPath: string): Promise<ContentSourceFile | null>
+  /** Strict release read: absent declared membership is null; unavailable authority rejects. */
+  readPublished?(projectPath: string): Promise<ContentSourceFile | null>
   /** Modification time for staleness comparisons; 0 when unknown/missing. */
   modifiedAt(projectPath: string): Promise<number>
   /** List file paths below a project-relative directory prefix. */
   list(prefix: string): Promise<Array<string>>
   /** Optional verified canonical search text; undefined uses the ordinary document parser. */
   searchContent?(projectPath: string): Promise<SearchContentProjection | undefined>
+  /** Full sections verified against this release; undefined requires canonical parsing. */
+  retrievalContent?(projectPath: string): Promise<PreparedRetrievalContent | undefined>
 }
