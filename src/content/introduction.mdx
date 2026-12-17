@@ -77,6 +77,10 @@ body, because existing callers do not send it, but is harmless in a
     `schema-watch check` compares a captured contract with a committed baseline
     and exits with code 1 on a breaking change.
   </Card>
+  <Card title="Cross-repository impact" icon="git-branch" href="/guides/cross-repo-impact">
+    Index the repositories that call your API, and `schema-watch check` lists
+    the exact files in each one that a breaking change reaches.
+  </Card>
   <Card title="CLI reference" icon="terminal" href="/reference/cli">
     Every command and flag, with exit codes.
   </Card>

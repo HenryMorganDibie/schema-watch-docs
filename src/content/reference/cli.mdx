@@ -66,6 +66,10 @@ npx schema-watch check --contract contract.json --baseline .schema-watch/baselin
 | `--frontend-src <dir>` | Scan this folder for files that reference changed endpoints. Overrides `frontendSrcDir`. |
 | `--sarif <file>` | Also write SARIF 2.1.0 for GitHub code scanning. |
 | `--project <id> --api-key <key>` | Use the hosted Cloud gate instead of `--baseline`. |
+| `--index <file>` | Add [cross-repository impact](/guides/cross-repo-impact) from an index written by `schema-watch index`. Repeat once per repository. |
+| `--impact-depth <n>` | How many import hops to follow from a file that calls a changed endpoint, 0 to 6. Default `2`. |
+| `--index-max-age-days <n>` | Flag indexes older than this as stale. Default `14`. |
+| `--impact-json <file>` | Also write the full impact report as JSON. |
 
 When `GITHUB_TOKEN` and the GitHub Actions environment are present, `check`
 also posts a pull request comment and a check run named `schema-watch`.
@@ -76,7 +80,27 @@ also posts a pull request comment and a check run named `schema-watch`.
 | --- | --- |
 | `0` | No breaking changes. |
 | `1` | At least one breaking change. |
-| `2` | Input error: no contract captured, a file not found, or neither `--baseline` nor Cloud credentials given. |
+| `2` | Input error: no contract captured, a file not found (including an `--index` file), or neither `--baseline` nor Cloud credentials given. |
+
+Adding `--index` never changes the exit code. Only a breaking change in the comparison fails the check.
+
+## `index`
+
+Reads one repository and writes an index of which files call which API routes, for [cross-repository impact](/guides/cross-repo-impact). The index holds file paths, route strings, property names, and import names, never source code.
+
+```bash
+npx schema-watch index ../web-app --repo web-app --out web.consumers.json
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `[dir]` | `.` | Repository or app folder to index. |
+| `--repo <name>` | `name` in `package.json`, else the folder name | Name used in reports. |
+| `--out <file>` | `schema-watch.consumers.json` | Output path. |
+| `--api-prefix <segment>` | `api` | Also treat `/<segment>/...` as API paths. Repeat for several. |
+| `--include-tests` | off | Keep test, mock, and story files, which are skipped by default. |
+
+`index` skips `node_modules`, build output, hidden folders, and files over 1 MB, and stops at 20,000 files. It warns when it finds no endpoint references.
 
 ## `context`
 
