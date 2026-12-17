@@ -4,12 +4,18 @@
 #
 #   Part 1 follows src/content/quickstart.mdx step by step.
 #   Part 2 follows the workflow in src/content/guides/ci-contract-check.mdx.
+#   Part 3 follows src/content/guides/cross-repo-impact.mdx. It runs only when
+#   the CLI has an `index` command, so earlier releases still verify cleanly.
 #
 # Usage: bash scripts/verify-docs.sh [schema-watch version, default: latest]
+#
+# To verify against an unreleased build instead of npm, point SCHEMA_WATCH_CLI
+# at it, for example:
+#   SCHEMA_WATCH_CLI="node /path/to/schema-watch/packages/agent/dist/cli.js" bash scripts/verify-docs.sh
 set -uo pipefail
 
 VERSION="${1:-latest}"
-SW="npx --yes schema-watch@${VERSION}"
+SW="${SCHEMA_WATCH_CLI:-npx --yes schema-watch@${VERSION}}"
 WORK="$(mktemp -d)"
 PIDS=()
 FAILURES=0
@@ -44,7 +50,7 @@ stop_api() {
 }
 
 cd "$WORK"
-echo "schema-watch@${VERSION} on $(node --version), working in $WORK"
+if [ -n "${SCHEMA_WATCH_CLI:-}" ]; then echo "$SCHEMA_WATCH_CLI on $(node --version), working in $WORK"; else echo "schema-watch@${VERSION} on $(node --version), working in $WORK"; fi
 
 # The sample API from the quickstart, verbatim.
 cat > api.mjs <<'JS'
@@ -196,6 +202,69 @@ if node -e 'const s=JSON.parse(require("fs").readFileSync("schema-watch.sarif","
   pass "SARIF 2.1.0 with results is written"
 else
   fail "SARIF 2.1.0 with results is written"
+fi
+
+echo
+echo "Cross-repository impact guide"
+
+cd "$WORK"
+# Capture first: with pipefail, `grep -q` closing the pipe early would read as "not found".
+help_text="$($SW --help 2>&1 || true)"
+if ! grep -qF "schema-watch index" <<<"$help_text"; then
+  echo "  skip  this CLI has no index command; the cross-repository guide applies to a later release"
+else
+  # A consuming repository, exactly as the guide lays it out.
+  mkdir -p storefront/src/api storefront/src/components
+  cat > storefront/src/api/users.js <<'JS'
+export const getUser = (id) => fetch(`/api/users/${id}`).then((r) => r.json())
+
+export const initials = (name) => name.split(' ').map((part) => part[0]).join('')
+JS
+  cat > storefront/src/components/UserCard.jsx <<'JS'
+import { getUser } from '../api/users'
+
+export async function UserCard({ id }) {
+  const user = await getUser(id)
+  return `${user.name} <${user.email}>`
+}
+JS
+  cat > storefront/src/components/Avatar.jsx <<'JS'
+import { initials } from '../api/users'
+
+export const Avatar = ({ name }) => initials(name)
+JS
+
+  out="$($SW index storefront --out storefront.consumers.json 2>&1)"; code=$?
+  expect_exit "index succeeds" "$code" 0
+  expect_contains "index names the repository" "$out" "Indexed storefront"
+  expect_contains "index counts the references" "$out" "1 reference an endpoint (1 references)"
+  expect_contains "index reports where it wrote" "$out" "Wrote storefront.consumers.json"
+  if grep -qE 'email|ada@example' storefront.consumers.json && grep -qE 'return `\$\{user' storefront.consumers.json; then
+    fail "the index must not contain source code"
+  else
+    pass "the index contains no source code"
+  fi
+
+  out="$($SW check --contract contract.json --baseline .schema-watch/baseline.json --index storefront.consumers.json 2>&1)"; code=$?
+  expect_exit "check with an index still fails the job" "$code" 1
+  expect_contains "impact summary" "$out" "Cross-repository impact: 1 of 1 indexed repository affected, 2 files, 1 with high confidence."
+  expect_contains "impact names the call site" "$out" "src/api/users.js:1"
+  expect_contains "impact names the component" "$out" "src/components/UserCard.jsx"
+  expect_contains "impact explains the connection and the field" "$out" "(via users.js; reads \`email\`)"
+  case "$out" in
+    *Avatar.jsx*) fail "a file importing only an unrelated export is not listed" ;;
+    *) pass "a file importing only an unrelated export is not listed" ;;
+  esac
+
+  $SW check --contract contract.json --baseline .schema-watch/baseline.json --index storefront.consumers.json --impact-json impact.json > /dev/null 2>&1
+  if node -e 'const r=JSON.parse(require("fs").readFileSync("impact.json","utf8")); process.exit(r.endpoints.length===1 && r.endpoints[0].repos[0].repo==="storefront" ? 0 : 1)'; then
+    pass "--impact-json writes the full report"
+  else
+    fail "--impact-json writes the full report"
+  fi
+
+  out="$($SW check --contract contract.json --baseline .schema-watch/baseline.json --index missing.consumers.json 2>&1)"; code=$?
+  expect_exit "a missing index file is an input error" "$code" 2
 fi
 
 echo

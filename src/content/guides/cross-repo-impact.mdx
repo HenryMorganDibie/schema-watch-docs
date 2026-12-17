@@ -1,0 +1,177 @@
+---
+title: See which files in other repositories a breaking change affects
+description: Index the repositories that call your API, then let schema-watch check list the exact files in each one that a breaking change reaches, ranked by how likely they are to break.
+lastVerified: "2026-12-17"
+---
+
+A breaking change rarely breaks only the repository it lives in. The web app, the mobile app, and the admin portal all call the same endpoint, and none of them is in the pull request. This guide adds one section to the `schema-watch check` report: the files in those other repositories that the change reaches.
+
+Nothing leaves your machine. Each consuming repository is reduced to a small **index** of route strings and file names, and `check` reads those index files alongside the contract.
+
+<Note>
+This guide needs `schema-watch` 0.2.0 or later. It builds on the comparison from the [quickstart](/quickstart), so you need a contract and a baseline first.
+</Note>
+
+## Before you begin
+
+- A contract and a committed baseline, as in the [CI guide](/guides/ci-contract-check).
+- A checkout of each repository that calls your API, on the machine or CI runner where you run `check`.
+- Node.js 22.5 or newer.
+
+## How it works
+
+1. `schema-watch index` reads one repository and writes an index file listing which files call which routes, which property names they use, and which files import which.
+2. `schema-watch check --index` takes the changed endpoints from the comparison and finds the files in each index that call them, including files that only reach the call through an import.
+3. Each file is listed with a confidence level and the reason it was included.
+
+## Index a consuming repository
+
+<Steps>
+  <Step title="Run index on the repository">
+    Point `index` at the repository, or at its app folder if it holds more than the app. Name it so reports are readable.
+
+    ```bash
+    npx schema-watch index storefront --out storefront.consumers.json
+    ```
+
+    A successful run reports what it found:
+
+    ```console
+    Indexed storefront
+      3 source files scanned, 1 reference an endpoint (1 references)
+    Wrote storefront.consumers.json
+    ```
+
+    The repository name defaults to the `name` in its `package.json`, then its folder name. Use `--repo <name>` to choose another.
+  </Step>
+
+  <Step title="Repeat for every consuming repository">
+    Each repository gets its own file. Index the web app, the mobile app, and anything else that calls the API.
+
+    ```bash
+    npx schema-watch index ../web-app --out web.consumers.json
+    npx schema-watch index ../mobile-app --out mobile.consumers.json
+    ```
+  </Step>
+</Steps>
+
+<Info>
+  An index contains file paths, route strings, property names, and import names. It never contains source code, comments, or string values, so it is safe to attach to a CI run or share with the team that owns the backend.
+</Info>
+
+## Check a change against the indexes
+
+Add `--index` to the check from the quickstart, once per repository:
+
+```bash
+npx schema-watch check --contract contract.json \
+  --baseline .schema-watch/baseline.json \
+  --index storefront.consumers.json
+```
+
+When the backend change reaches the repository, the report gains a section for it:
+
+```console
+BREAKING  GET /api/users/:id (response)
+    id: string → number
+    email was removed (was string)
+
+Cross-repository impact: 1 of 1 indexed repository affected, 2 files, 1 with high confidence.
+
+BREAKING  GET /api/users/:id (response)
+    storefront: 2 files, high confidence (70)
+        src/components/UserCard.jsx  (via users.js; reads `email`)
+        src/api/users.js:1  (GET call; changed field not seen here)
+
+Indexes used:
+    storefront, indexed today, 3 files, 1 reference
+
+Breaking API contract changes detected.
+```
+
+The exit code is unchanged. Only a breaking change fails the check, so adding `--index` never turns a passing run into a failing one. In GitHub Actions, the same section appears in the pull request comment, with the reason for each file in a collapsible list.
+
+### Read each line
+
+| Part | Meaning |
+| --- | --- |
+| `src/api/users.js:1` | The file and line that call the endpoint. |
+| `GET call` | The file makes an HTTP request to the changed route with that method. |
+| `via users.js` | The file does not call the route itself. It imports a file that does, one or more hops away. |
+| `reads \`email\`` | The file mentions a field that changed. This is the strongest sign of a real break. |
+| `changed field not seen here` | The file calls the endpoint but never mentions the changed field. |
+| `no sign it sends \`tenantId\`` | For a newly required request field: the file calls the endpoint and never mentions the field, so it probably does not send it. |
+
+A file that imports only an unrelated function from an API client is not listed. In the example, `Avatar.jsx` imports `initials` from the same module as `getUser`, so it does not appear.
+
+### Understand the confidence
+
+The score from 0 to 100 only orders the list. Read the reason beside each file.
+
+| Band | Score | Typical cause |
+| --- | --- | --- |
+| High | 70 or more | A file that mentions a changed field and either calls the endpoint or imports a file that does. |
+| Medium | 40 to 69 | A file that calls the endpoint without mentioning the changed field, or reaches it through several imports. |
+| Low | Below 40 | A path constant with no visible call, or a long chain of imports. |
+
+A repository takes the band of its strongest file.
+
+An endpoint with no consumers is reported plainly, never dropped:
+
+```console
+BREAKING  GET /api/reports/:id (response)
+    no references found in 3 indexed repositories
+```
+
+That means none were found in the indexes you passed, not that none exist.
+
+## Run it in CI
+
+Check out each consuming repository next to the backend, index it, and pass the indexes to the check you already run. Add these steps before the `check` step of the [CI guide](/guides/ci-contract-check) workflow, and add `--index` flags to that step:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    repository: your-org/web-app
+    path: consumers/web-app
+    token: ${{ secrets.CONSUMER_REPOS_TOKEN }}
+
+- name: Index the consumers
+  run: npx schema-watch index consumers/web-app --repo web-app --out web.consumers.json
+```
+
+The default `GITHUB_TOKEN` can read only the repository running the workflow. Create a fine-grained token with read-only **Contents** access to the other repositories and store it as `CONSUMER_REPOS_TOKEN`.
+
+An index records the commit it was built from and when. Indexes older than 14 days are flagged in the report. Change the limit with `--index-max-age-days`.
+
+## What it cannot see
+
+The analysis reads source code. It finds likely consumers and does not prove them.
+
+- It finds routes written as strings in HTTP calls, such as `fetch`, `axios`, and client methods, and in API-prefixed constants. A URL assembled at runtime from configuration or several variables is invisible.
+- It understands JavaScript, TypeScript, Vue, Svelte, Dart, Kotlin, Swift, and Java. Import chains are followed for JavaScript, TypeScript, Vue, Svelte, and Dart.
+- A field counts as read when the file mentions its name. A file that uses `email` for a different object looks the same.
+- It covers REST and JSON. GraphQL, gRPC, and WebSocket traffic is not part of the contract.
+- Test, mock, and story files are skipped. Keep them with `--include-tests`.
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="index warns that no endpoint references were found">
+    The folder holds no recognizable API calls, or your API is not under `/api`. Point `index` at the app folder, or add your prefix with `--api-prefix v2`. The flag can be repeated.
+  </Accordion>
+  <Accordion title="A file that calls the endpoint is missing">
+    Check that the call uses a string or template literal for the route, and that the file is not a test or mock. If the route is built at runtime, the index cannot see it.
+  </Accordion>
+  <Accordion title="The report says an index is days old">
+    The index was built before recent changes in that repository. Run `index` again on its latest commit. Calls added since then are not in the report.
+  </Accordion>
+  <Accordion title="check exits with code 2 and says the index was not found, or is not an index">
+    The path given to `--index` does not exist (`Consumer index not found`), or the file was not written by `schema-watch index` (`Not a Schema-Watch consumer index`). Regenerate it with the command in the message.
+  </Accordion>
+</AccordionGroup>
+
+## Related
+
+- [CLI reference](/reference/cli) for every `index` and `check` flag.
+- [Block breaking API changes in GitHub Actions](/guides/ci-contract-check) for the pull request check this guide extends.
