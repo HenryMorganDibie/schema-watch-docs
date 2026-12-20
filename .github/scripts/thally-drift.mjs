@@ -34,6 +34,9 @@ const LOCAL_ONLY_OK = new Set([
   ".github/workflows/verify-docs.yml",
   ".github/workflows/thally-drift.yml",
   ".github/scripts/thally-drift.mjs",
+  // Maintainer-only starter release helpers are intentionally not shipped to sites.
+  ".github/scripts/prepare-ci-refresh.mjs",
+  ".github/scripts/prepare-ci-refresh.test.mjs",
 ]);
 
 const findings = [];
@@ -44,6 +47,7 @@ const starterFiles = sh("git", ["-C", starterDir, "ls-files", ".github"]).split(
 const behind = [];
 const missing = [];
 for (const file of starterFiles) {
+  if (LOCAL_ONLY_OK.has(file)) continue;
   const theirs = readFileSync(join(starterDir, file));
   if (!existsSync(file)) { missing.push(file); continue; }
   if (!theirs.equals(readFileSync(file))) behind.push(file);
