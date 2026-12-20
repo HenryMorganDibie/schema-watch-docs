@@ -1,6 +1,9 @@
 /** Customer workflow must fail closed before unsupported or unsafe updates. */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import { parse } from 'yaml'
 
@@ -63,4 +66,53 @@ test('existing open update PRs are retained without overwriting or dispatching C
   assert.match(existingBranch, /without a matching open pull request/)
   assert.match(existingBranch, /exit 1/)
   assert.doesNotMatch(existingBranch, /git push|git commit|gh workflow run/)
+})
+
+test('workflow changes require separate write access and a successful push before PR creation', t => {
+  const root = mkdtempSync(join(tmpdir(), 'weekly-customer-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const run = job.steps.find(step => step.id === 'pull-request').run
+  const guard = run.indexOf('workflow_changes=')
+  assert.ok(guard > run.indexOf('current_base=') && guard < run.indexOf('git checkout -b'))
+  mkdirSync(join(root, '.github/workflows'), { recursive: true })
+  writeFileSync(join(root, '.github/workflows/ci.yml'), 'name: CI\n')
+  // Exercise the real publication shell with local Git status and no network.
+  const script = `
+    set -euo pipefail
+    git() {
+      case "$1" in
+        status|init) command git "$@" ;;
+        push) echo PUSH; return "$PUSH_STATUS" ;;
+        checkout|commit|config|add) echo "$1" ;;
+        *) exit 99 ;;
+      esac
+    }
+    gh() { [[ "$1 $2" == "pr create" ]] && echo PR_CREATED; }
+    git init -q
+    branch=fixture
+    ${run.slice(guard)}
+  `
+  const publish = (agent, status) => spawnSync('bash', ['-c', script], {
+    cwd: root, encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH, HOME: root, RUNNER_TEMP: root, GITHUB_OUTPUT: join(root, 'output'),
+      BASE_BRANCH: 'main', HAS_AGENT_TOKEN: String(agent), PUSH_STATUS: String(status),
+    },
+  })
+  const denied = publish(false, 0)
+  assert.equal(denied.status, 1)
+  assert.match(denied.stdout, /--apply --require-complete/)
+  assert.doesNotMatch(denied.stdout, /checkout|PUSH|PR_CREATED/)
+  const rejected = publish(true, 1)
+  assert.equal(rejected.status, 1)
+  assert.match(rejected.stdout, /PUSH[\s\S]*workflow write permissions/)
+  assert.doesNotMatch(rejected.stdout, /PR_CREATED/)
+  const authorized = publish(true, 0)
+  assert.equal(authorized.status, 0, authorized.stderr)
+  assert.match(authorized.stdout, /PUSH\nPR_CREATED/)
+  assert.match(readFileSync(join(root, 'output'), 'utf8'), /needs_dispatch=false/)
+  rmSync(join(root, '.github/workflows/ci.yml'))
+  const ordinary = publish(false, 0)
+  assert.equal(ordinary.status, 0, ordinary.stderr)
+  assert.match(readFileSync(join(root, 'output'), 'utf8'), /needs_dispatch=true/)
 })
