@@ -5,6 +5,10 @@
 name: Thally drift
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/**"
   schedule:
     - cron: "23 5 * * *"
   workflow_dispatch:
