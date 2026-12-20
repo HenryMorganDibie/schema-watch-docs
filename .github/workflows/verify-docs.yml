@@ -7,12 +7,15 @@ on:
     paths:
       - "src/content/**"
       - "scripts/verify-docs.sh"
+      - ".github/scripts/**"
       - ".github/workflows/verify-docs.yml"
   push:
     branches: [main]
     paths:
       - "src/content/**"
       - "scripts/verify-docs.sh"
+      - ".github/scripts/**"
+      - ".github/workflows/verify-docs.yml"
   schedule:
     # Weekly, so a new CLI release that changes documented output is caught
     # even when nobody touches the docs.
