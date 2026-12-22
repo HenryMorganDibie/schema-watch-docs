@@ -5,8 +5,8 @@
   "defaultBranch": "main",
   "runtime": {
     "repository": "thallylabs/thally",
-    "commitSha": "4276e3ad6958f4d52b674e2406ced5196c48b0fd",
-    "treeSha": "4286c1dad55b7d7cab9f13a3f160c994739bc331"
+    "commitSha": "c4e84f60e6ed3b0351282cee8e5a02ae5219ceca",
+    "treeSha": "49a4890fa24f401f4f03178edf5b8289e3cf4ee3"
   },
   "packages": {
     "@thallylabs/core": "^0.2.20"
